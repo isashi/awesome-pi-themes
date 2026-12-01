@@ -78,10 +78,45 @@ function applyLook(ctx: ExtensionContext): void {
 	}));
 
 	ctx.ui.setFooter((tui, theme, footerData) => {
+		// getBranch() is synchronous on pi but returns a Promise on hosts with
+		// async session reads (senpi). render() must stay synchronous, so it
+		// draws from a snapshot that each render refreshes in the background
+		// (awaiting a plain array is a no-op). A changed branch asks for one more
+		// render; an unchanged one does not, so this never loops.
+		let entries: Awaited<ReturnType<typeof ctx.sessionManager.getBranch>> = [];
+		let refreshing = false;
+		let refreshAgain = false;
+		let disposed = false;
+		const branchKey = (list: typeof entries) => `${list.length}:${list.at(-1)?.id ?? ""}`;
+		const refreshEntries = async () => {
+			if (refreshing) {
+				refreshAgain = true;
+				return;
+			}
+			refreshing = true;
+			try {
+				const next = await ctx.sessionManager.getBranch();
+				if (disposed || branchKey(next) === branchKey(entries)) return;
+				entries = next;
+				tui.requestRender();
+			} catch {
+				// Keep the previous snapshot; the next render retries.
+			} finally {
+				refreshing = false;
+				if (refreshAgain && !disposed) {
+					refreshAgain = false;
+					void refreshEntries();
+				}
+			}
+		};
 		const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
 		return {
-			dispose: unsubscribe,
+			dispose() {
+				disposed = true;
+				unsubscribe();
+			},
 			render(width: number): string[] {
+				void refreshEntries();
 				const branch = footerData.getGitBranch();
 				const left = branch ? theme.bg("selectedBg", theme.fg("accent", ` ⎇ ${branch} `)) : "";
 
@@ -97,7 +132,7 @@ function applyLook(ctx: ExtensionContext): void {
 				let input = 0;
 				let output = 0;
 				let cost = 0;
-				for (const entry of ctx.sessionManager.getBranch()) {
+				for (const entry of entries) {
 					if (entry.type === "message" && entry.message.role === "assistant") {
 						const message = entry.message as AssistantMessage;
 						input += message.usage.input;
